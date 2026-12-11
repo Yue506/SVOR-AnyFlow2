@@ -1,0 +1,19 @@
+# Install the CUDA-enabled PyTorch wheel matching your cluster first (>=2.5).
+# Install matching torchvision alongside torch (e.g. torch 2.5.1 + torchvision 0.20.1).
+# Keep SVOR's original diffusers/transformers API; no AnyFlow2 0.42 upgrade.
+diffusers==0.31.0
+transformers==4.46.2
+accelerate==1.1.1
+huggingface-hub==0.26.2
+safetensors>=0.4.5
+numpy<2
+scipy==1.15.3
+opencv-python-headless==4.10.0.84
+Pillow
+einops
+omegaconf==2.3.0
+decord
+imageio[ffmpeg]
+scikit-image==0.24.0
+dataclasses-json
+pycocotools

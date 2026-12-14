@@ -1,5 +1,19 @@
 # SVOR × AnyFlow 2.0 — 条件蒸馏（1/2/4/8 NFE）
 
+## 训练性能对照
+
+- `bash scripts/launch_f.sh F3 --fast-path` 在无 padding、同尺寸的单卡序列上，每次主干前向只展开一次 RoPE 网格，供 Q/K、VACE、主干和反向重算复用。保持原频率精度。FlashAttention 可跳过无 padding 的 K/V 打包，CUDA autocast 下 LoRA 可省去同精度往返转换。默认关闭。
+- `--batch-teacher-cfg` 可单独追加。将正负条件合为 batch=2，减少 Teacher 调用次数，计算的分支数不变。需要更多激活显存，可能 OOM，也可能因内核变化产生浮点差异。先测普通 fast-path。
+- 日志指标合并成每轮一次跨卡归约，保留各次更新的非有限值检查。rank 0 的 iteration_s 包括数据等待和优化器更新，data_wait_s 为读取缓存的主线程等待时间，save_s 单独记录落盘及同步耗时。峰值为 rank 0 累计 allocated 显存。
+- 训练中途切换版本需重启进程。旧存档可加载，续训仍会重置轨迹和 RNG。
+
+已设置 TEACHER、CACHE、OUT 后，在空闲的单机上执行以下命令。默认每种配置从同一 Teacher 启动，沿用 F3 的 1:2 更新，强制从首轮开启 DM。每组运行 16 轮，舍弃前 4 轮，比较剩余 12 轮的总时间和中位数。缓存最好提前预热。日志在 OUT 下独立的新目录，不写权重。此脚本只测吞吐，不能用来比较收敛质量。正式训练请勿使用 `--benchmark-only`。
+
+```bash
+NPROC_PER_NODE=1 SHARE_FROZEN=1 bash scripts/bench_f3.sh
+# 如有显存余量，可增加 BENCH_CFG=1 同时测合批版本
+```
+
 ## F 组训练
 
 在仓库根目录设置 TEACHER、CACHE 和 OUT。CACHE 指向已生成的条件缓存，训练脚本不会重采样帧数，73 帧实验请选对应缓存。OUT 为父目录，脚本自动追加组名。每个分布式任务需独立 GPU 和 rendezvous 端口，多节点沿用 launch_train.sh 的环境变量。

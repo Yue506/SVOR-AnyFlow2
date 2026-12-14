@@ -34,7 +34,10 @@ class TrainLoRALinear(nn.Module):
 
     def forward(self, x):
         # CUDA autocast keeps the low-rank GEMMs in BF16; weights/Adam states stay FP32.
-        return self.base(x) + self.b(self.a(x.float())).to(x.dtype) * self.scale
+        # BF16 -> FP32 -> BF16 on every adapter copies whole video activations.
+        direct = (getattr(self, "fast_path", False) and x.is_cuda and
+                  torch.is_autocast_enabled() and x.dtype == torch.get_autocast_dtype("cuda"))
+        return self.base(x) + self.b(self.a(x if direct else x.float())).to(x.dtype) * self.scale
 
     @torch.no_grad()
     def merged_weight(self):

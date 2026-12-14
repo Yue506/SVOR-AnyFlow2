@@ -4,6 +4,7 @@ import json
 import math
 import os
 import random
+import time
 from pathlib import Path
 import torch
 import torch.distributed as dist
@@ -11,7 +12,7 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, DistributedSampler
 from anyflow_svor.data import ConditionDataset, one_sample
 from anyflow_svor.io import load_model, write_model
-from anyflow_svor.model import enable_training, share_frozen_parameters
+from anyflow_svor.model import enable_training, share_frozen_parameters, TrainLoRALinear
 from anyflow_svor.ema import TrainableEMA
 from anyflow_svor.scheduler import FlowMapDiscreteScheduler
 from anyflow_svor.dtr import DTR, unwrap
@@ -41,6 +42,9 @@ def parse(argv=None):
     p.add_argument("--fake-steps-per-student", type=int, default=1,
                    help="Independent fake optimizer updates after each student update")
     p.add_argument("--dm-warmup",type=int,default=200)
+    p.add_argument("--benchmark-only", action="store_true", help="Run optimizer updates without writing any checkpoints")
+    p.add_argument("--fast-path", action="store_true", help="Reuse dense rotary grids and skip redundant activation copies")
+    p.add_argument("--batch-teacher-cfg", action="store_true", help="Batch teacher CFG branches (needs GPU headroom)")
     p.add_argument("--share-frozen", action="store_true", help="Tie frozen weights to the teacher")
     p.add_argument("--reference-head", action="store_true", help="Use original basis-first projection")
     p.add_argument("--ema-decay", type=float, default=0., help="Optional trainable-only EMA, e.g. 0.999")
@@ -104,6 +108,9 @@ def restore(model,state):
 def train_iteration(engine, stream, gopt, dopt, i, fake_updates, args, device, world, ema=None):
     """One student optimizer step followed by N complete fake optimizer steps."""
     logs = {}
+    started = time.perf_counter()
+    read_time = 0.
+    metrics = {}
     fake_budgets = []
     for substep in range(args.fake_steps_per_student + 1):
         if substep == 0:
@@ -115,7 +122,9 @@ def train_iteration(engine, stream, gopt, dopt, i, fake_updates, args, device, w
         # Identical budget on all ranks. At 1:1 this preserves the original sequence.
         budget = random.Random(budget_seed).choice(args.steps)
         opt.zero_grad(set_to_none=True)
+        before_read = time.perf_counter()
         batch = next(stream) if engine.needs_condition(budget, role) else None
+        read_time += time.perf_counter() - before_read
         loss,details=engine.step(batch,budget,i,role,device)
         del batch
         finite=torch.isfinite(loss).to(torch.int32)
@@ -127,19 +136,22 @@ def train_iteration(engine, stream, gopt, dopt, i, fake_updates, args, device, w
         opt.zero_grad(set_to_none=True)
         if role == "generator" and ema is not None:
             ema.update()
-        for k,v in details.items():
-            v=v.float().detach()
-            if world>1: dist.all_reduce(v); v/=world
-            logs[k] = logs.get(k, 0.) + float(v)
-        grad_key = role + "_grad"
-        logs[grad_key] = logs.get(grad_key, 0.) + float(norm)
+        for k, v in details.items():
+            metrics.setdefault(k, []).append(v.detach().float())
+        metrics.setdefault(role + "_grad", []).append(norm.detach().float())
         logs[role + "_steps"] = budget
         if role == "fake":
             fake_budgets.append(budget)
             fake_updates += 1
         del loss, details
-    logs["fake"] /= len(fake_budgets)
-    logs["fake_grad"] /= len(fake_budgets)
+    # Keep per-update nonfinite checks. Delay only logging reductions.
+    packed = torch.stack([torch.stack(values).mean() for values in metrics.values()])
+    if world > 1:
+        dist.all_reduce(packed)
+        packed /= world
+    logs.update(zip(metrics, packed.tolist()))
+    logs["iteration_s"] = time.perf_counter() - started
+    logs["data_wait_s"] = read_time
     logs["fake_budgets"] = fake_budgets
     logs["fake_updates"] = fake_updates
     logs["student_updates"] = i + 1
@@ -182,6 +194,12 @@ def main():
         if a.share_frozen:
             share_frozen_parameters(model, teacher)
         model.to(device).train()
+    if a.fast_path:
+        for model in (teacher, student, fake):
+            model.fast_path = True
+            for module in model.modules():
+                if isinstance(module, TrainLoRALinear):
+                    module.fast_path = True
     if world>1:
         student=DDP(student,device_ids=[local],broadcast_buffers=False,find_unused_parameters=a.full_student)
         fake=DDP(fake,device_ids=[local],broadcast_buffers=False)
@@ -207,7 +225,8 @@ def main():
     scheduler=FlowMapDiscreteScheduler(shift=a.shift,final_step_size_scale=a.final_step_size_scale)
     engine=DTR(student,teacher,fake,scheduler,a.guidance,a.context_scale,a.trajectory_weight,
                a.distribution_weight,a.dm_warmup,not a.no_mirror,
-               region_weight=a.region_weight,temporal_weight=a.temporal_weight)
+               region_weight=a.region_weight,temporal_weight=a.temporal_weight,
+               batch_teacher_cfg=a.batch_teacher_cfg)
     if rank==0:
         Path(a.out).mkdir(parents=True,exist_ok=True)
         (Path(a.out)/"train_args.json").write_text(json.dumps(vars(a),indent=2))
@@ -217,9 +236,12 @@ def main():
         fake_updates = logs["fake_updates"]
         if rank==0:
             print(json.dumps({"iteration":i+1,**logs,"peak_gib":torch.cuda.max_memory_allocated()/2**30}),flush=True)
-        if (i+1)%a.save_every==0 or i+1==a.iterations:
+        if not a.benchmark_only and ((i+1)%a.save_every==0 or i+1==a.iterations):
+            save_start = time.perf_counter()
             if rank==0: save_state(a.out,i+1,student,fake,gopt,dopt,a,ema,fake_updates=fake_updates)
             if world>1: dist.barrier()
+            if rank==0:
+                print(json.dumps({"checkpoint":i+1, "save_s":time.perf_counter()-save_start}),flush=True)
     if world>1: dist.destroy_process_group()
 
 if __name__=="__main__":

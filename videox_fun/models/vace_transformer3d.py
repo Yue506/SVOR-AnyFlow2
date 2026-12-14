@@ -7,7 +7,7 @@ from diffusers.utils import is_torch_version
 import math
 from typing import Any, Dict
 
-from .wan_transformer3d import WanTransformer3DModel, WanAttentionBlock, sinusoidal_embedding_1d
+from .wan_transformer3d import WanTransformer3DModel, WanAttentionBlock, sinusoidal_embedding_1d, prepare_dense_rope
 from ..dist import (
     get_sequence_parallel_rank,
     get_sequence_parallel_world_size,
@@ -326,12 +326,21 @@ class VaceWanModel(WanTransformer3DModel):
         if self.sp_world_size > 1:
             x = torch.chunk(x, self.sp_world_size, dim=1)[self.sp_world_rank]
 
+        # The dense grid is shared by Q/K, VACE, main blocks and checkpoint replay.
+        # With no padding, FlashAttention can flatten K/V without packing copies.
+        freqs = self.freqs
+        if getattr(self, "fast_path", False) and self.sp_world_size == 1:
+            grids = grid_sizes.tolist()
+            if all(g == grids[0] and math.prod(g) == seq_len for g in grids):
+                freqs = prepare_dense_rope(freqs, grids[0])
+                seq_lens = None
+
         # arguments
         kwargs = dict(
             e=e0,
             seq_lens=seq_lens,
             grid_sizes=grid_sizes,
-            freqs=self.freqs,
+            freqs=freqs,
             context=context,
             context_lens=context_lens,
             dtype=dtype,

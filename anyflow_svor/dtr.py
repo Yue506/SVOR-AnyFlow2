@@ -6,7 +6,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-def native_forward(model, x, t, condition, *, negative=False, r=None, qt=None, qr=None):
+def native_forward(model, x, t, condition, *, negative=False, paired=False, r=None, qt=None, qr=None):
     # Public SVOR expects BCHFW latent tensor and a list of unpadded prompt sequences.
     core = model.module if hasattr(model, "module") else model
     patch = core.patch_size
@@ -16,6 +16,12 @@ def native_forward(model, x, t, condition, *, negative=False, r=None, qt=None, q
     kwargs = dict(x=x.to(torch.bfloat16 if x.is_cuda else torch.float32), t=t, context=[condition["negative" if negative else "prompt"]],
                   seq_len=seq_len, vace_context=condition["vace"][None],
                   vace_context_scale=condition["context_scale"])
+    if paired:
+        if x.shape[0] != 1 or r is not None:
+            raise ValueError("Paired CFG requires a single teacher sample")
+        kwargs.update(x=kwargs["x"].expand(2, -1, -1, -1, -1), t=t.expand(2),
+                      context=[condition["prompt"], condition["negative"]],
+                      vace_context=kwargs["vace_context"].expand(2, -1, -1, -1, -1))
     if r is not None:
         kwargs.update(r_timestep=r,query_timesteps=qt,query_r_timesteps=qr)
     with torch.autocast("cuda", dtype=torch.bfloat16, enabled=x.is_cuda):
@@ -45,11 +51,12 @@ def region_weights(vace, latent, region_weight):
 class DTR:
     def __init__(self, student, teacher, fake, scheduler, guidance=6., context_scale=1.,
                  trajectory_weight=1., distribution_weight=1., warmup=200, mirror=True,
-                 *, region_weight=1., temporal_weight=0.):
+                 *, region_weight=1., temporal_weight=0., batch_teacher_cfg=False):
         if not math.isfinite(region_weight) or region_weight <= 0:
             raise ValueError("region_weight must be finite and positive")
         if not math.isfinite(temporal_weight) or temporal_weight < 0:
             raise ValueError("temporal_weight must be finite and >= 0")
+        self.batch_teacher_cfg = batch_teacher_cfg
         self.region_weight = region_weight
         self.temporal_weight = temporal_weight
         self.student,self.teacher,self.fake,self.scheduler = student,teacher,fake,scheduler
@@ -124,6 +131,10 @@ class DTR:
 
     @torch.no_grad()
     def teacher_velocity(self,s,inp):
+        if self.batch_teacher_cfg and self.guidance != 1:
+            both = native_forward(self.teacher, inp["latents"], inp["timestep"], s["c"], paired=True)
+            cond, uncond = both.chunk(2)
+            return uncond + self.guidance * (cond - uncond)
         cond=native_forward(self.teacher,inp["latents"],inp["timestep"],s["c"])
         if self.guidance==1:
             return cond

@@ -280,8 +280,25 @@ def get_1d_rotary_pos_embed_riflex(
         return freqs_cis
 
 
+def prepare_dense_rope(freqs, grid):
+    """Expand a shared, unpadded grid once per forward, keeping original precision."""
+    f, h, w = grid
+    c = freqs.size(1)
+    ft, fh, fw = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    return torch.cat((
+        ft[:f, None, None].expand(f, h, w, -1),
+        fh[None, :h, None].expand(f, h, w, -1),
+        fw[None, None, :w].expand(f, h, w, -1),
+    ), dim=-1).reshape(f * h * w, 1, c)
+
+
 @amp.autocast(enabled=False)
 def rope_apply(x, grid_sizes, freqs):
+    if freqs.ndim == 3:
+        # Dense VACE only. Broadcasting avoids per-sample cat and stack copies.
+        z = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
+        return torch.view_as_real(z * freqs).flatten(-2).float()
+
     n, c = x.size(2), x.size(3) // 2
 
     # split freqs

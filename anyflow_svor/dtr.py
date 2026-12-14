@@ -24,9 +24,34 @@ def native_forward(model, x, t, condition, *, negative=False, r=None, qt=None, q
 def timevec(raw, scheduler, device):
     return scheduler.apply_shift(raw.to(device)).reshape(1) * scheduler.config.num_train_timesteps
 
+def temporal_velocity_loss(student, teacher):
+    """MSE of adjacent latent-time velocity differences, [B,C,T,H,W]."""
+    residual = student.float() - teacher.detach().float()
+    if residual.size(2) < 2:
+        return residual.sum() * 0.
+    return residual.diff(dim=2).square().mean()
+
+
+def region_weights(vace, latent, region_weight):
+    """One SVOR condition: inactive + reactive latents followed by MUSE mask."""
+    channels = 2 * latent.size(1)
+    if vace.size(0) != channels + 64 or vace.shape[1:] != latent.shape[2:]:
+        raise ValueError("Region weighting needs 64 aligned MUSE channels after the two VAE latents")
+    coverage = vace[channels:].mean(dim=0, dtype=torch.float32).clamp_(0, 1)
+    weights = (1 - coverage) + region_weight * coverage
+    return weights / weights.mean()
+
+
 class DTR:
     def __init__(self, student, teacher, fake, scheduler, guidance=6., context_scale=1.,
-                 trajectory_weight=1., distribution_weight=1., warmup=200, mirror=True):
+                 trajectory_weight=1., distribution_weight=1., warmup=200, mirror=True,
+                 *, region_weight=1., temporal_weight=0.):
+        if not math.isfinite(region_weight) or region_weight <= 0:
+            raise ValueError("region_weight must be finite and positive")
+        if not math.isfinite(temporal_weight) or temporal_weight < 0:
+            raise ValueError("temporal_weight must be finite and >= 0")
+        self.region_weight = region_weight
+        self.temporal_weight = temporal_weight
         self.student,self.teacher,self.fake,self.scheduler = student,teacher,fake,scheduler
         self.guidance,self.context_scale = guidance,context_scale
         self.trajectory_weight,self.distribution_weight,self.warmup = trajectory_weight,distribution_weight,warmup
@@ -124,17 +149,41 @@ class DTR:
         pos=curve["clean"].double()
         return .5*self.distribution_weight*F.mse_loss(pos,(pos-grad.double()).detach())
 
+    def regression_terms(self, s, curve):
+        weights = None
+        if self.region_weight != 1.:
+            weights = region_weights(s["c"]["vace"], s["x"], self.region_weight)
+
+        def terms(query):
+            pred = query["velocity"]
+            target = self.teacher_velocity(s, query)
+            if weights is None:
+                mse = F.mse_loss(pred, target)
+            else:
+                mse = ((pred - target).square().mean(dim=1) * weights).mean()
+            temporal = temporal_velocity_loss(pred, target) if self.temporal_weight else None
+            return self.trajectory_weight * mse, temporal
+
+        regression, temporal = terms(curve)
+        if "mirror" in curve:
+            other, other_temporal = terms(curve["mirror"])
+            regression = .5 * (regression + other)
+            if temporal is not None:
+                temporal = .5 * (temporal + other_temporal)
+        return regression, temporal
+
     def step(self,batch,steps,iteration,role,device):
         generator=role=="generator"
         s=self.state(batch,steps,role,device)
         curve,to_r,delta=self.student_curve(s,generator)
         if generator:
-            regression=self.trajectory_weight*F.mse_loss(curve["velocity"],self.teacher_velocity(s,curve))
-            if "mirror" in curve:
-                m=curve["mirror"]
-                regression=.5*(regression+self.trajectory_weight*F.mse_loss(m["velocity"],self.teacher_velocity(s,m)))
+            regression, temporal = self.regression_terms(s, curve)
             loss=regression
             logs={"regression":regression.detach()}
+            if temporal is not None:
+                loss = loss + self.temporal_weight * temporal
+                logs["temporal"] = temporal.detach()
+                logs["temporal_weighted"] = self.temporal_weight * temporal.detach()
             if self.distribution_weight and iteration>=self.warmup:
                 inp=self.distribution_inputs(s,curve)
                 dm=self.distribution_loss(s,curve,inp)

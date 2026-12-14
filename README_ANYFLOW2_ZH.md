@@ -1,5 +1,39 @@
 # SVOR × AnyFlow 2.0 — 条件蒸馏（1/2/4/8 NFE）
 
+## F 组训练
+
+在仓库根目录设置 TEACHER、CACHE 和 OUT。CACHE 指向已生成的条件缓存，训练脚本不会重采样帧数，73 帧实验请选对应缓存。OUT 为父目录，脚本自动追加组名。每个分布式任务需独立 GPU 和 rendezvous 端口，多节点沿用 launch_train.sh 的环境变量。
+
+```bash
+export TEACHER=/shared/distill/teacher
+export CACHE=/shared/distill/cache_73f
+export OUT=/shared/distill/f_runs
+export NPROC_PER_NODE=4
+bash scripts/launch_f.sh F3
+# 续训同一组。迭代次数表示目标总数。
+bash scripts/launch_f.sh F3 --resume "$OUT/F3/step_0000600/training-state.pt"
+```
+
+| 组 | 采样步数 | Student / Fake 更新 | 时序权重 | DM 权重 | Basis |
+|---|---|---:|---:|---:|---:|
+| F0 | 1/2/4/8 | 600 / 1200 | 0 | 1 | 128 |
+| F1 | 1/2/4/8 | 1500 / 3000 | 0 | 1 | 128 |
+| F2 | 4 | 1500 / 3000 | 0 | 1 | 128 |
+| F3 | 4 | 1500 / 3000 | 0.1 | 1 | 128 |
+| F4 | 4 | 1500 / 3000 | 0.25 | 1 | 128 |
+| F5 | 4 | 1500 / 3000 | 0 | 0.5 | 128 |
+| F6 | 4 | 1500 / 3000 | 0 | 1 | 32 |
+
+各组默认 region-weight=1、EMA=0.995、dm-warmup=200，每 300 次 Student 更新保存一次。额外参数放在组名之后，例如 `bash scripts/launch_f.sh F3 --share-frozen`。F1 的第 600 次存档可复用为同配置短训对照。F2～F6 推理请显式指定 `--steps 4`。这里的 F0 基于新版训练循环，不保证逐样本重现外部 E2 实验。
+
+直接调用 train_anyflow2_svor.py 或 scripts/launch_train.sh 时，以下三个参数保留兼容默认值。
+
+- `--fake-steps-per-student 1` 为正整数。每轮先更新一次 Student，再独立更新 N 次 Fake，各自按预算推进轨迹。预热期照常训练 Fake。EMA、存档、DM 预热和 iterations 均按 Student 计数。改变比例也会改变共享数据流和随机数的消费顺序。
+- `--region-weight 1.0` 为正数。仅对 Student 速度回归加权。MUSE 的 64 个子像素通道取均值得覆盖率 m，权重为 (1−m)+m×region_weight，再除以该样本时空平均权重。完全覆盖时设 1.5 即为背景的 1.5 倍。默认走原始 MSE 路径。
+- `--temporal-weight 0`（别名 `--temporal-velocity-weight`）为非负数。对 Student 与 Teacher 的速度残差沿 latent 时间轴做相邻差分，取平方均值。单时间点返回零。主查询与镜像分别计算、等权平均，复用已有 Teacher 输出。73 帧对应 19 个 latent 时间点，含 18 个差分。时序项使用全空间，不随区域权重改变。
+- Student 总损失为 trajectory_weight × 区域回归 MSE + temporal_weight × 时序 MSE + 预热后的原始分布匹配项。Fake 的损失函数保持原样。
+- 日志中的 temporal 和 temporal_weighted 分别为启用时的时序原值及加权值。fake、fake_grad 为轮内均值，fake_steps 为最后一次预算，fake_budgets 为全部预算。student_updates 和 fake_updates 为累计更新数。新存档记录 Fake 计数，旧版按存档中的比例推算，缺省按 1:1。续训需传回相同实验参数，轨迹和 RNG 仍按原逻辑重置。
+
 ## 通用优化（2026-12-14）
 
 保留原 DTR 目标、CFG、步数配比和 checkpoint 参数名。已有 Student 可直接加载。

@@ -1,5 +1,11 @@
 # SVOR-AnyFlow2 验证报告
 
+## 2026-12-14 F 组训练功能
+
+云端 Python 3.12、PyTorch 2.5.1+cpu，运行 `python -m unittest discover -s tests -v`，18 项通过。新增 5 项覆盖参数默认值和非法输入、时序差分与梯度、MUSE 覆盖率及全空/全满 Mask、镜像损失和原始 MSE、共享参数小模型的完整训练循环。AdamW 状态验证 2 次 Student 更新对应 4 次 Fake 更新、2 次 EMA 更新，DM 预热按 Student 计数。
+
+使用命令行替身截获 F0～F6 的 torchrun 参数，交给实际训练解析器核对各组配置。未启动真实 F 组训练，未验证 GPU、多卡通信、业务缓存和闪烁改善。
+
 ## 2026-12-14 通用优化
 
 云端 Linux、Python 3.12、PyTorch 2.5.1+cpu、Diffusers 0.31.0。原始 8 项及新增 5 项测试全部通过。四个命令行入口的 --help 均能运行。

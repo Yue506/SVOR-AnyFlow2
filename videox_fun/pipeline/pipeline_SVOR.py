@@ -459,6 +459,9 @@ class SVORPipeline(DiffusionPipeline):
         comfyui_progressbar: bool = False,
         inactive_aug: bool = False,
         reactive_mask: bool = False,
+        fixed_text=None,
+        fp32_noise: bool = False,
+        timings=None,
     ) -> Union[WanPipelineOutput, Tuple]:
         """
         Function invoked when calling the pipeline for generation.
@@ -475,6 +478,12 @@ class SVORPipeline(DiffusionPipeline):
         num_videos_per_prompt = 1
 
         # 1. Check inputs. Raise error if not correct
+        if fixed_text is not None:
+            if any(x is not None for x in (prompt, negative_prompt, prompt_embeds, negative_prompt_embeds)):
+                raise ValueError("Use fixed_text without other prompt inputs")
+            if len(fixed_text) != 2 or any(x.ndim != 2 for x in fixed_text):
+                raise ValueError("Expected a pair of unpadded [tokens, dim] tensors")
+            prompt_embeds = fixed_text[0].unsqueeze(0)
         self.check_inputs(
             prompt,
             height,
@@ -497,7 +506,19 @@ class SVORPipeline(DiffusionPipeline):
             batch_size = prompt_embeds.shape[0]
 
         device = self._execution_device
-        weight_dtype = self.text_encoder.dtype
+        weight_dtype = self.vae.dtype if fixed_text is not None else self.text_encoder.dtype
+
+        def mark(stage):
+            if timings is None:
+                return
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            now = time.perf_counter()
+            if stage:
+                timings[stage] = now - mark.last
+            mark.last = now
+
+        mark(None)
 
         # here `guidance_scale` is defined analog to the guidance weight `w` of equation (2)
         # of the Imagen paper: https://arxiv.org/pdf/2205.11487.pdf . `guidance_scale = 1`
@@ -505,19 +526,24 @@ class SVORPipeline(DiffusionPipeline):
         do_classifier_free_guidance = guidance_scale > 1.0
 
         # 3. Encode input prompt
-        prompt_embeds, negative_prompt_embeds = self.encode_prompt(
-            prompt,
-            negative_prompt,
-            do_classifier_free_guidance,
-            num_videos_per_prompt=num_videos_per_prompt,
-            prompt_embeds=prompt_embeds,
-            negative_prompt_embeds=negative_prompt_embeds,
-            max_sequence_length=max_sequence_length,
-            device=device,
-        )
-        if do_classifier_free_guidance:
-            prompt_embeds = negative_prompt_embeds + prompt_embeds
+        if fixed_text is not None:
+            pos, neg = fixed_text
+            prompt_embeds = [neg, pos] if do_classifier_free_guidance else [pos]
+        else:
+            prompt_embeds, negative_prompt_embeds = self.encode_prompt(
+                prompt,
+                negative_prompt,
+                do_classifier_free_guidance,
+                num_videos_per_prompt=num_videos_per_prompt,
+                prompt_embeds=prompt_embeds,
+                negative_prompt_embeds=negative_prompt_embeds,
+                max_sequence_length=max_sequence_length,
+                device=device,
+            )
+            if do_classifier_free_guidance:
+                prompt_embeds = negative_prompt_embeds + prompt_embeds
 
+        mark("text_s")
         # AnyFlow2 uses an interval scheduler; ordinary SVOR is unchanged.
         is_anyflow2 = hasattr(self.transformer.head, "curvature")
         if is_anyflow2:
@@ -557,9 +583,13 @@ class SVORPipeline(DiffusionPipeline):
         if comfyui_progressbar:
             pbar.update(1)
 
+        mark("condition_s")
         target_shape = list(z0.shape)
         target_shape[1] = int(target_shape[1] / 2)
-        noise = randn_tensor(target_shape, generator=generator, device=device, dtype=torch.float32 if is_anyflow2 else weight_dtype)
+        noise = randn_tensor(target_shape, generator=generator, device=device,
+                             dtype=torch.float32 if is_anyflow2 or fp32_noise else weight_dtype)
+        if not is_anyflow2:
+            noise = noise.to(weight_dtype)
 
         seq_len = math.ceil(
             (target_shape[3] * target_shape[4])
@@ -578,6 +608,7 @@ class SVORPipeline(DiffusionPipeline):
 
         z = torch.cat([z] * 2) if do_classifier_free_guidance else z
 
+        mark("setup_s")
         # 7. Denoising loop
         num_warmup_steps = max(len(timesteps) - num_inference_steps * self.scheduler.order, 0)
         with self.progress_bar(total=num_inference_steps) as progress_bar:
@@ -639,6 +670,7 @@ class SVORPipeline(DiffusionPipeline):
                 if comfyui_progressbar:
                     pbar.update(1)
 
+        mark("denoise_s")
         if output_type == "numpy":
             video = self.decode_latents(latents, ref_images)
         elif not output_type == "latent":
@@ -647,6 +679,7 @@ class SVORPipeline(DiffusionPipeline):
         else:
             video = latents
 
+        mark("decode_s")
         # Offload all models
         self.maybe_free_model_hooks()
 

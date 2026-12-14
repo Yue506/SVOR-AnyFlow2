@@ -34,12 +34,17 @@ class DTR:
         self.carry = {}
         self.indices = {}
 
+    def needs_condition(self, steps, role):
+        return (role, steps) not in self.carry
+
     @torch.no_grad()
     def state(self, batch, steps, role, device):
         key = (role,steps)
         index = self.indices.get(key,0) % steps
         raw = self.scheduler.get_raw_timesteps(steps,device=device)
-        if index == 0 or key not in self.carry:
+        if self.needs_condition(steps, role):
+            if batch is None:
+                raise ValueError("A new rollout needs a condition")
             index = 0
             shape = tuple(batch["latent_shape"].tolist())
             c = {k:batch[k].to(device, dtype=torch.bfloat16 if device.type=="cuda" else torch.float32) for k in ("vace","prompt","negative")}

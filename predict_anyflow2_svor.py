@@ -1,5 +1,6 @@
 """Native SVOR inference with exported standalone AnyFlow2 student."""
 import argparse
+import json
 import time
 from pathlib import Path
 import torch
@@ -28,7 +29,12 @@ def main():
     p.add_argument("--fps",type=int,default=30)
     p.add_argument("--dilation",type=int,default=0)
     p.add_argument("--seed",type=int,default=43)
-    p.add_argument("--prompt",default=PROMPT)
+    text = p.add_mutually_exclusive_group()
+    text.add_argument("--prompt",default=PROMPT)
+    text.add_argument("--text-embeds", help="Fixed pos/neg .pt file, bypass UMT5")
+    p.add_argument("--reference-head", action="store_true")
+    p.add_argument("--legacy-teacher-noise", action="store_true", help="Reproduce original SVOR BF16 noise")
+    p.add_argument("--profile", action="store_true", help="Synchronize at stage boundaries")
     a=p.parse_args()
     if a.frames<1 or (a.frames-1)%4 or min(a.size)<=0 or any(x%16 for x in a.size):
         raise ValueError("H,W multiples of 16; F=4n+1")
@@ -36,12 +42,19 @@ def main():
     is_student=a.student is not None
     model,meta=load_model(a.student or a.teacher,device)
     a.steps=a.steps or ([1,2,4,8] if is_student else [20])
-    pipe=encoder_pipeline(a.base,cfg_load(a.config),device,model.eval().requires_grad_(False))
+    cfg = cfg_load(a.config)
+    if a.text_embeds:
+        from anyflow_svor.io import load_text_embeds
+        prompts = {"fixed_text": load_text_embeds(a.text_embeds, cfg, device)}
+    else:
+        prompts = {"prompt": a.prompt, "negative_prompt": NEGATIVE}
+    pipe=encoder_pipeline(a.base,cfg,device,model.eval().requires_grad_(False),skip_text=bool(a.text_embeds))
     if is_student:
         if meta.get("role")!="student" or meta["basis"] is None:
             raise ValueError("Use an exported AnyFlow2 student")
         if any(s not in meta["step_choices"] for s in a.steps):
             raise ValueError("Requested step budget not trained")
+        model.head.curvature.fuse_projection = not a.reference_head
         pipe.scheduler=FlowMapDiscreteScheduler(shift=meta["shift"],final_step_size_scale=meta["final_step_size_scale"])
         guide,context=1.,meta["context_scale"]
     else:
@@ -53,15 +66,24 @@ def main():
     out=Path(a.out);out.mkdir(parents=True,exist_ok=True)
     for steps in a.steps:
         generator=torch.Generator(device=device).manual_seed(a.seed)
-        torch.cuda.synchronize();start=time.perf_counter()
+        timings = {} if a.profile else None
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+        start=time.perf_counter()
         with torch.no_grad():
-            sample=pipe(prompt=a.prompt,negative_prompt=NEGATIVE,height=a.size[0],width=a.size[1],
+            sample=pipe(**prompts, fp32_noise=not a.legacy_teacher_noise, timings=timings,
+                        height=a.size[0],width=a.size[1],
                         video=video,mask_video=mask,num_inference_steps=steps,generator=generator,
                         guidance_scale=guide,context_scale=context).videos
         torch.cuda.synchronize()
         elapsed=time.perf_counter()-start
+        peak = torch.cuda.max_memory_allocated(device) / 2**30
         save_videos_grid(sample,str(out/f"{Path(a.video).stem}_{'student' if is_student else 'teacher'}_{steps}steps.mp4"),fps=a.fps)
-        print(f"NFE={steps} pipeline_seconds={elapsed:.3f} peak_GiB={torch.cuda.max_memory_allocated()/2**30:.2f}",flush=True)
+        print(json.dumps({"role": "student" if is_student else "teacher", "steps": steps,
+                          "seed": a.seed, "pipeline_seconds": elapsed, "peak_GiB": peak,
+                          "noise": "fp32" if is_student or not a.legacy_teacher_noise else "bf16",
+                          **(timings or {})}), flush=True)
+        del sample
 
 if __name__=="__main__":
     main()

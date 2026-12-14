@@ -5,7 +5,7 @@ import torch
 import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 from videox_fun.models import VaceWanModel
-from anyflow_svor.model import enable_training, install_head
+from anyflow_svor.model import enable_training, install_head, share_frozen_parameters
 from anyflow_svor.dtr import DTR
 from anyflow_svor.scheduler import FlowMapDiscreteScheduler
 
@@ -16,8 +16,13 @@ def main():
     torch.manual_seed(0)
     teacher=VaceWanModel(vace_layers=[0],vace_in_dim=6,in_dim=2,out_dim=2,
         dim=32,ffn_dim=64,freq_dim=16,text_dim=16,text_len=8,num_heads=4,num_layers=2).eval().requires_grad_(False)
-    student=DDP(enable_training(install_head(copy.deepcopy(teacher),4,5.),2,2))
-    fake=DDP(enable_training(install_head(copy.deepcopy(teacher),4,5.),2,2))
+    def build_role():
+        model = enable_training(install_head(copy.deepcopy(teacher), 4, 5.), 2, 2)
+        if os.getenv("SHARE_FROZEN") == "1":
+            share_frozen_parameters(model, teacher)
+        return DDP(model)
+    student=build_role()
+    fake=build_role()
     torch.manual_seed(rank+1)
     sample={"vace":torch.randn(6,2,4,4),"prompt":torch.randn(4,16),
             "negative":torch.randn(3,16),"latent_shape":torch.tensor([2,2,4,4])}

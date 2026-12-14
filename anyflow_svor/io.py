@@ -113,17 +113,39 @@ def load_model(folder, device="cpu", *, basis=None, shift=None):
         install_head(model, basis, shift)
     return model.to(device), meta
 
-def encoder_pipeline(root, cfg, device, transformer=None):
+def load_text_embeds(path, cfg, device):
+    """Read unpadded positive and negative T5 outputs for one fixed prompt pair."""
+    data = torch.load(path, map_location="cpu", weights_only=True)
+    def read(keys):
+        value = next((data[k] for k in keys if k in data and torch.is_tensor(data[k])), None)
+        if value is None:
+            raise ValueError(f"Expected a tensor under one of {keys}")
+        if value.ndim == 3 and value.shape[0] == 1:
+            value = value[0]
+        config = cfg.text_encoder_kwargs
+        if (value.ndim != 2 or not 0 < value.size(0) <= config.text_length
+                or value.size(1) != config.dim or not value.is_floating_point()
+                or not torch.isfinite(value).all()):
+            raise ValueError(f"Invalid text embedding for {keys[0]}")
+        return value.to(device=device, dtype=torch.bfloat16).contiguous()
+    return (read(("pos", "prompt_embeds", "prompt")),
+            read(("neg", "negative_prompt_embeds", "negative")))
+
+
+def encoder_pipeline(root, cfg, device, transformer=None, *, skip_text=False):
     root = Path(root)
     vae = AutoencoderKLWan.from_pretrained(
         str(root / cfg.vae_kwargs.get("vae_subpath", "vae")),
         additional_kwargs=OmegaConf.to_container(cfg.vae_kwargs)).to(device=device, dtype=torch.bfloat16).eval()
-    tokenizer = AutoTokenizer.from_pretrained(str(root / cfg.text_encoder_kwargs.get("tokenizer_subpath", "tokenizer")))
-    text = WanT5EncoderModel.from_pretrained(
-        str(root / cfg.text_encoder_kwargs.get("text_encoder_subpath", "text_encoder")),
-        additional_kwargs=OmegaConf.to_container(cfg.text_encoder_kwargs), low_cpu_mem_usage=True).to(device=device, dtype=torch.bfloat16).eval()
+    tokenizer = text = None
+    if not skip_text:
+        tokenizer = AutoTokenizer.from_pretrained(str(root / cfg.text_encoder_kwargs.get("tokenizer_subpath", "tokenizer")))
+        text = WanT5EncoderModel.from_pretrained(
+            str(root / cfg.text_encoder_kwargs.get("text_encoder_subpath", "text_encoder")),
+            additional_kwargs=OmegaConf.to_container(cfg.text_encoder_kwargs), low_cpu_mem_usage=True).to(device=device, dtype=torch.bfloat16).eval()
     scheduler = FlowMatchEulerDiscreteScheduler(**filter_kwargs(FlowMatchEulerDiscreteScheduler, OmegaConf.to_container(cfg.scheduler_kwargs)))
     pipe = SVORPipeline(tokenizer=tokenizer, text_encoder=text, vae=vae, transformer=transformer, scheduler=scheduler)
     vae.requires_grad_(False)
-    text.requires_grad_(False)
+    if text is not None:
+        text.requires_grad_(False)
     return pipe

@@ -1,5 +1,21 @@
 # SVOR × AnyFlow 2.0 — 条件蒸馏（1/2/4/8 NFE）
 
+## 通用优化（2026-12-14）
+
+保留原 DTR 目标、CFG、步数配比和 checkpoint 参数名。已有 Student 可直接加载。
+
+| 功能 | 入口与默认行为 |
+|---|---|
+| 曲率头 | 训练与推理默认先按每条样本的时间系数合成权重，再对 token 投影。逐帧时间表回退到原实现。两端都支持 `--reference-head` 对照，浮点运算顺序有变化。 |
+| 轨迹缓存 | 仅新轨迹读取条件，后续区间沿用对应角色和步数的缓存。会改变固定 seed 下的样本消费顺序。每次更新后及时释放梯度。 |
+| 共享冻结权重 | 训练追加 `--share-frozen`。仅限同源 LoRA 模式。三个模型的模块对象独立，仅共享冻结参数，默认关闭。 |
+| EMA | 训练追加 `--ema-decay 0.999`。仅 rank 0 对 Student 可训练权重进行滑动平均。额外占用一份可训练参数的显存，并额外导出完整 `student_ema/`。默认关闭。续训要保留 EMA 时传入相同 decay。 |
+| 固定文本 | 缓存与推理两端均可追加 `--text-embeds /path/text_embeds_bf16.pt`，跳过 tokenizer 和 UMT5 加载。使用相同文件并新建缓存目录。 |
+| 对照推理 | `predict_anyflow2_svor.py` 默认用 FP32 抽取配对噪声，Teacher 随后转为模型精度。复现原 SVOR 时用 `--legacy-teacher-noise`。原 `predict_SVOR.py` 默认行为保持不变。 |
+| 性能 | 每个步数独立重置 CUDA 峰值并输出 JSON。可加 `--profile` 同步计时，分为文本、VAE 与 MUSE 条件、初始化、去噪、解码。pipeline_seconds 不含视频文件读写和模型加载。同步会影响性能。 |
+
+固定文本文件使用 `torch.save({"pos": pos, "neg": neg}, path)`，两个张量均为去除 padding 的浮点 T5 输出，形状分别为 `[L,4096]` 或 `[1,L,4096]`，各自长度 1～512。也支持 `prompt_embeds/negative_prompt_embeds` 和 `prompt/negative` 张量键。固定模式下请省略 manifest 中的 prompt、negative_prompt 字段以及推理参数 `--prompt`。模型目录仍需包含 VAE。
+
 ## 1. 代码来源与边界
 
 - 小米 SVOR: https://github.com/xiaomi-research/svor, commit df1fe23248c46477aea665c0f116fff91184f26d。
@@ -44,7 +60,7 @@ python prepare_teacher.py --base "$BASE" \
 
 严格校验 base tensor 与 LoRA key/shape，然后调用小米官方 merge_lora 顺序融合。若发现缺失键或非公开 VideoX-Fun LoRA 格式立即报错，不猜测映射。当前不支持含文本编码器 LoRA 的私有 checkpoint；官方 SVOR transformer LoRA 是适配目标。
 融合后 Teacher 只保存 transformer，T5/VAE 仍用 base。
-推荐先用原版 predict_SVOR.py 与已融合 teacher 做同 seed 对照，确认模型身份。融合 Teacher 可用 predict_anyflow2_svor.py --teacher "$TEACHER" --steps 20（其余输入参数同 Student）。
+推荐先用原版 predict_SVOR.py 与已融合 teacher 做同 seed 对照，确认模型身份。融合 Teacher 可用 predict_anyflow2_svor.py --teacher "$TEACHER" --steps 20 --legacy-teacher-noise（其余输入参数同 Student）。
 
 ## 4. 训练数据（无 GT）
 
@@ -93,7 +109,7 @@ bash scripts/launch_train.sh
 Checkpoint 每 250 iteration 保存一个目录：
 - student/model.safetensors + metadata.json：部署独立模型（BF16）。
 - training-state.pt：继续训练所需的 adapter / head 参数及 optimizer。
-恢复：同配置追加 --resume /path/step_0000250/training-state.pt。恢复迭代和 optimizer，rollout 与数据流/RNG 重置，不保证位级重现。没有 EMA；每份导出是当次实际 Student 参数。
+恢复：同配置追加 --resume /path/step_0000250/training-state.pt。恢复迭代和 optimizer，rollout 与数据流/RNG 重置，不保证位级重现。默认导出当次 Student 参数，可选 EMA 另存。
 请按显存/速度设置保存频率，导出完整模型可能占数 GB/次。
 
 ## 6. 推理
@@ -110,7 +126,7 @@ Student 输出仅有一次基座 forward/NFE，不含 Teacher / Fake Score。1 N
 
 ## 7. 修改文件
 
-- anyflow_svor/curvature.py: NVIDIA 原始 basis head。
+- anyflow_svor/curvature.py: NVIDIA basis head 与共享时间系数的投影优化。
 - anyflow_svor/scheduler.py、time_weight_util.py: NVIDIA scheduler 移植，兼容旧 diffusers。
 - anyflow_svor/dtr.py: 条件 DTR（teacher、student、fake 携带同一 VACE context）。
 - anyflow_svor/model.py: 原生 SVOR head 改造、训练期 LoRA 与合并导出。

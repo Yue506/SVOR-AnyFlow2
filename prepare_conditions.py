@@ -19,6 +19,7 @@ def main():
     p.add_argument("--size", type=int, nargs=2, default=[384,672], metavar=("H","W"))
     p.add_argument("--frames", type=int, default=49)
     p.add_argument("--dilation", type=int, default=0)
+    p.add_argument("--text-embeds", help="Fixed pos/neg .pt file, bypass UMT5")
     p.add_argument("--overwrite", action="store_true")
     a = p.parse_args()
     if a.frames < 1 or (a.frames-1)%4 or any(x<=0 or x%16 for x in a.size):
@@ -32,7 +33,14 @@ def main():
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     config = cfg_load(a.config)
-    pipe = encoder_pipeline(a.base, config, device)
+    fixed = None
+    if a.text_embeds:
+        from anyflow_svor.io import load_text_embeds
+        if any("prompt" in row or "negative_prompt" in row for row in rows):
+            raise ValueError("Remove per-row prompts when using --text-embeds")
+        fixed = load_text_embeds(a.text_embeds, config, device)
+        fingerprint = hashlib.sha256(Path(a.text_embeds).read_bytes()).hexdigest()
+    pipe = encoder_pipeline(a.base, config, device, skip_text=fixed is not None)
     for index in range(rank, len(rows), world):
         row = rows[index]
         video_path = resolve_path(a.manifest, row["video"])
@@ -47,6 +55,8 @@ def main():
         spec = [str(video_path), str(mask_path), h,w,frames,dilation,
                 row.get("prompt", PROMPT), row.get("negative_prompt", NEGATIVE),
                 str(Path(a.base).resolve()), str(Path(a.config).resolve())]
+        if fixed is not None:
+            spec.append(fingerprint)
         digest = hashlib.sha256(json.dumps(spec,ensure_ascii=False).encode()).hexdigest()[:16]
         target = out / f"{index:08d}-{digest}.safetensors"
         if target.exists() and not a.overwrite:
@@ -57,7 +67,10 @@ def main():
             z0 = pipe.vace_encode_frames(video, None, masks=mask)
             m0 = pipe.vace_encode_masks(mask,None)
             z = pipe.vace_latent(z0,m0)
-            pos, neg = pipe.encode_prompt([spec[6]], [spec[7]], True, device=device)
+            if fixed is None:
+                pos, neg = pipe.encode_prompt([spec[6]], [spec[7]], True, device=device)
+            else:
+                pos, neg = [fixed[0]], [fixed[1]]
             shape = [z0.shape[1]//2,*z0.shape[2:]]
         sample = {"vace": z[0].cpu().contiguous(), "prompt":pos[0].cpu().contiguous(),
                   "negative":neg[0].cpu().contiguous(), "latent_shape":torch.tensor(shape,dtype=torch.int64)}

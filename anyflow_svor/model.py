@@ -81,3 +81,22 @@ def merged_state_dict(model):
         if mod.base.bias is not None:
             state[name+".bias"]=cpu(mod.base.bias)
     return state
+
+
+def share_frozen_parameters(model, teacher):
+    """Tie only frozen parameters of models built from the same checkpoint.
+
+    Module instances, training flags, checkpoint closures, LoRAs and curvature
+    projections remain local to each role. Call before moving adapters to CUDA.
+    """
+    source = dict(teacher.named_parameters())
+    for name, param in list(model.named_parameters()):
+        if param.requires_grad:
+            continue
+        original = name.replace(".base.", ".")
+        ref = source.get(original)
+        if ref is None or ref.requires_grad or ref.shape != param.shape or ref.dtype != param.dtype:
+            raise ValueError(f"Incompatible frozen parameter: {name}")
+        parent, key = name.rsplit(".", 1) if "." in name else ("", name)
+        setattr(model.get_submodule(parent), key, ref)
+    return model

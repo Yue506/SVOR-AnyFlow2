@@ -1,4 +1,16 @@
-# SVOR-AnyFlow2 v0.1 验证报告
+# SVOR-AnyFlow2 验证报告
+
+## 2026-12-14 通用优化
+
+云端 Linux、Python 3.12、PyTorch 2.5.1+cpu、Diffusers 0.31.0。原始 8 项及新增 5 项测试全部通过。四个命令行入口的 --help 均能运行。
+
+- 对照原版投影的 FP32 输出、输入和参数梯度，覆盖有无 bias、1/3/5 query。另测 CPU BF16 autocast 前向及逐帧回退。
+- 使用小型 VaceWanModel 交替更新 Student 和 Fake，检查共享参数、Teacher 不变性、条件复用、原始和 EMA 导出及 EMA 状态重载。
+- 验证固定文本张量格式和异常输入。使用简化 VAE、真实小模型与两个 scheduler 运行无 T5 推理，检查正负提示顺序、配对初始噪声及分段计时字段。
+- 两进程 Gloo 在 TCP transport 初始化时遇到 Operation not permitted，指定回环网卡后仍失败。共享权重的多卡路径尚未验证。支持 Gloo 的环境可运行 `SHARE_FROZEN=1 PYTHONPATH=. torchrun --standalone --nproc-per-node=2 tests/ddp_smoke.py`。
+- 未实测 CUDA/NCCL、业务权重、真实消除质量、速度或显存收益。尚不能判断 640 面积档 89 帧是否能开启 DMD。
+
+## v0.1 原始验证记录
 
 日期：2026-12-11。
 上游：Xiaomi SVOR df1fe23248c46477aea665c0f116fff91184f26d；

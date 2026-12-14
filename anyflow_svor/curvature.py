@@ -24,6 +24,7 @@ class Anyflow2CurvatureHead(torch.nn.Module):
         if shift <= 0:
             raise ValueError('AnyFlow2 basis shift must be positive.')
         self.shift = float(shift)
+        self.fuse_projection = True
         self.num_train_timesteps = num_train_timesteps
         self.in_features = base_proj.in_features
         self.out_features = base_proj.out_features
@@ -134,6 +135,23 @@ class Anyflow2CurvatureHead(torch.nn.Module):
 
         _, _, query_timesteps, query_r_timesteps = torch.broadcast_tensors(timestep, r_timestep, query_timesteps, query_r_timesteps)
         coeffs = self._coefficients(query_timesteps, query_r_timesteps)
+        # SVOR uses a single time grid per sample. Mix the K projections
+        # before applying them to N tokens, avoiding [B,N,K,D] activations.
+        # Keep the original implementation for frame-specific time grids.
+        if self.fuse_projection and coeffs.shape[1] == 1:
+            batch, tokens, _ = hidden_states.shape
+            mix = coeffs[:, 0].expand(batch, -1, -1)
+            queries = mix.shape[1]
+            proj = self.basis_proj
+            weight = mix.to(proj.weight.dtype) @ proj.weight.flatten().view(self.num_horizon_basis, -1)
+            weight = weight.reshape(batch, queries * self.out_features, self.in_features)
+            output = torch.bmm(hidden_states, weight.transpose(1, 2))
+            if proj.bias is not None:
+                bias = mix.to(proj.bias.dtype) @ proj.bias.view(self.num_horizon_basis, -1)
+                output = output + bias.reshape(batch, 1, -1).to(output.dtype)
+            output = output.view(batch, tokens, queries, self.out_features).transpose(1, 2).contiguous()
+            return output if has_explicit_query else output[:, 0]
+
         basis_outputs = self.basis_proj(hidden_states)
         basis_outputs = basis_outputs.reshape(hidden_states.shape[0], hidden_states.shape[1], self.num_horizon_basis, -1)
 

@@ -1,31 +1,65 @@
-# SVOR 遮罩感知 FFN 缓存实验
+# SVOR × AnyFlow2 推理消融 H1–H6
 
-参考 [HetCache, CVPR 2026](https://arxiv.org/abs/2603.24260)。本分支验证一个更小的问题：少步蒸馏后，在保留全局注意力的条件下，背景 FFN 是否还有值得利用的跨步冗余？
+参考 [HetCache, CVPR 2026](https://arxiv.org/abs/2603.24260)。本分支是适配 SVOR 的实验实现。H3、H4 使用近似探针，未复现论文的全部设置及 EMA 更新。H6 指跨视频时间位置的 K/V 合并。训练、权重、VACE 分支和采样器保持原样。所有开关默认关闭。
 
-## 实现边界
+## 运行
 
-- 只在 predict_anyflow2_svor.py 显式提供 --hetcache-threshold 时启用。模型权重、训练、VACE 条件分支、注意力、位置编码、时间门控和曲率头保持原样。仅支持单设备、单视频、无填充的原生 Wan 网格。一次请求独占模型，禁止并发或在包装期间导出。
-- 对预处理后的 mask 做 16×16 最大池化，首帧单独保留，后续每四帧取并集。默认向空间扩一格、时间前后各扩一格。保护区始终刷新。1/2 步、空遮罩和全保护区直接绕过。
-- 默认取中间四层。在所选第一层的调制后 FFN 输入每隔 32 通道采样，用相对 L1 距离逐 token 比较最近全算步。CFG 两路取最大漂移，各自保存输出。所有选中层共享刷新索引。未刷新的位置沿用上次全算的 FFN 输出，当前时间门控仍重新计算。
-- 首尾全算，最多连续一次局部刷新。需刷新比例达到 90% 时全算。没有实现论文的整步跳过、聚类、注意力相关性筛选或 EMA。探针可能漏掉深层变化，保护区也可能通过后续注意力间接受到影响。
-- 缓存常驻量约为 层数 × CFG批量 × token数 × 隐藏维度 × 元素字节数，另有探针和临时张量。动态索引会触发同步。长序列注意力占比高时可能更慢。
-
-## 同输入对照
-
-在仓库根目录设置 BASE、STUDENT、VIDEO、MASK、EMBEDS 环境变量。示例阈值仅用于扫参，先确认导出模型支持 4 步和 8 步。按实际训练尺寸和帧数修改。
+在仓库根目录按 README_ANYFLOW2_ZH.md 配置环境。以下路径用自己的模型和输入替换。只选导出模型支持的步数，尺寸和帧数与训练约定一致。
 
 ```bash
-set -eo pipefail
-args=(--base "$BASE" --student "$STUDENT" --video "$VIDEO" --mask "$MASK"
-      --text-embeds "$EMBEDS" --frames 49 --size 384 672 --steps 4 8
-      --seed 43 --profile --out runs/hc)
-python predict_anyflow2_svor.py "${args[@]}" | tee baseline.log
-for d in 0.1 0.25 0.5; do
-  python predict_anyflow2_svor.py "${args[@]}" --hetcache-threshold "$d" \
-    --hetcache-layers 4 --hetcache-margin 1 | tee "hc-$d.log"
-done
+export BASE=/models/base STUDENT=/models/student EMBEDS=/models/text_embeds_bf16.pt
+export VIDEO=/data/example.mp4 MASK=/data/mask.mp4 OUT=runs/example
+export STEPS="4 8"
+DRY_RUN=1 bash scripts/ablate_hc.sh --frames 49 --size 384 672
+bash scripts/ablate_hc.sh --frames 49 --size 384 672
+
+# 单次组合，去掉全部 --hN 即可跑 baseline
+python predict_anyflow2_svor.py --base "$BASE" --student "$STUDENT" \
+  --video "$VIDEO" --mask "$MASK" --text-embeds "$EMBEDS" --out "$OUT/pair" \
+  --frames 49 --size 384 672 --steps 4 --profile --seed 43 \
+  --h2 --h3 --h5 --hc-keep 0.4 --hetcache-layers 4
+
+# 使用融合 Teacher 时
+unset STUDENT
+export TEACHER=/models/teacher STEPS=20 OUT=runs/example_teacher
+bash scripts/ablate_hc.sh --frames 49 --size 384 672
 ```
 
-Teacher 可替换为 --teacher "$TEACHER" --steps 20 并移除 Student 参数和原步数。不同视频使用独立目录。每组预热后重复至少三次，交替顺序，记录 pipeline_seconds 中位数、去噪时间、peak_GiB 和 hetcache.events。tokens 为每个选中 FFN 实际重算的序列长度，不代表全模型 FLOPs。若全是 full，先看遮罩占比和阈值。单独对比小目标、快速移动、触边和大遮罩，逐帧检查残留、接缝和闪烁。出现质量回退或无端到端收益时关闭开关。未完成实卡验证。
+不使用固定文本时取消 EMBEDS，并从单次命令移除 --text-embeds。批量脚本启动 15 个独立进程，按组保存视频和 run.log。每次重复或换视频请换 OUT，同目录同名输出会覆盖。脚本额外参数只传各组共用的设置，单独的 H 开关请在单次命令中使用。
 
-CPU 单测可运行 python -m unittest discover -s tests -p test_hetcache.py -v。
+## 开关与计算范围
+
+| 开关 | 功能 | 单开效果 |
+|---|---|---|
+| --h1 | 在选中层对刷新位置压紧计算 FFN，其他位置复用前一全算步输出 | 按相对漂移排序 |
+| --h2 | 全量投影和 RoPE 后压紧 Q，复用未选中位置的注意力输出 | 保留全部 K/V，除非启用 H6 |
+| --h3 | uniform 均匀抽样、attention 相关性、cluster 相关性加球面 K-Means | 单开记录候选数量，搭配 H1/H2 执行 |
+| --h4 | 比较相邻步下采样 latent 的相对 L1，取 CFG 最大值并累加，足够小时复用上一全算步输出 | 跳过整次模型调用，仍执行当前 scheduler 更新 |
+| --h5 | 使用压缩前 Mask 变化、占用率和共同可见背景帧差，提升运动路径附近的刷新优先级 | 单开记录统计，影响 H1/H2 的排序和 H6 候选资格 |
+| --h6 | 保留首帧，对 T1/T2、T3/T4 等相邻时间片同位置的背景 K/V 做成对均值合并 | 可用于单步，所有 Q 保留，除非启用 H2 |
+
+H1/H2/H3/H5 共享第一选中层的归一化调制输入，每隔 32 通道取样。H3 在全算步抽取 ROI Query 和部分头计算相关性，下次局部刷新时使用缓存分数，cluster 在当前条件分支背景特征上迭代三次，按簇内相对排名分配固定总预算。H5 把归一化运动分数加到排序分数上，不改变核心保护区。uniform 与 H5 同开时由运动分数决定排序。H3 的相关性衡量背景作为 K/V 的参考价值，对 Query 刷新价值只是代理指标。
+
+首帧独立，其余每四帧取 Mask 并集，空间以 16×16 像素为格。H1/H2 保护目标和时空邻域，首尾步全算，局部刷新后强制重新建立锚点。空遮罩、全保护或 1/2 步时不做 H1/H2 局部刷新。H4 不受空间保护约束，首尾不跳，跳过后清空局部缓存。H6 允许在首尾步压缩，按共同可见区域 RGB 变化和 RoPE 后采样 Key 的相似度筛选，两路 CFG 必须同时通过。全算步在日志中表示未发生 H1/H2/H4 复用，是否压缩 K/V 另看 kv。
+
+## 参数与日志
+
+| 参数 | 默认值 | 含义 |
+|---|---:|---|
+| --hetcache-layers / --hetcache-margin | 4 / 1 | 主干中间连续层数和空间保护格数，时间保护固定前后各一格 |
+| --hc-keep | 0.4 | 保护区外重算比例，向上取整，设 1 禁用局部复用 |
+| --hetcache-threshold | 未设 | 有 H1/H2 时额外强制高漂移位置刷新，可能超过预算。无任何 H 开关时保持上一版 FFN 实验行为 |
+| --hc-selector / --hc-clusters / --hc-probes | cluster / 8 / 16 | H3 策略、簇数、最大 ROI 查询数 |
+| --hc-reuse / --hc-max-reuse | 0.05 / 1 | H4 累积漂移阈值、最大连续跳步 |
+| --hc-partial-limit | 未设 | H4 高于此值时禁用局部刷新，例如与 0.05 搭配设 0.075 |
+| --hc-motion / --hc-similarity | 0.04 / 0.95 | H6 的 RGB 运动上限和 Key 余弦相似度下限 |
+| --hc-no-mass | 关闭 | H6 默认用扩展点积通道对合并项加 log(2)，此开关关闭补偿 |
+
+每个预算输出 JSON，记录 pipeline_seconds、peak_GiB、分阶段计时及 hetcache.config、backbone_calls、events。mode 为 full、partial 或 reuse。selected 包含保护区，q_tokens 和 ffn_tokens 为单个选中层的实际计算长度，kv 按被包装层顺序记录。未包装模块没有对应计数。H6 合并不改变 NFE。输出名包含开关和配置摘要。
+
+## 验证建议与限制
+
+- 仅单设备、单视频、未填充网格、全局双向注意力、eager eval，允许批内双路 CFG。包装期间独占模型，不并发、不导出。旧版 --hetcache-threshold 单开路径和新版 --h1 的探针位置不同。
+- 比较 H3/H5 时固定 keep，关闭额外漂移保护，核对 selected。H4 需加相同实际 Backbone 调用次数的原生少步对照。H6 用 --hc-no-mass 对照。各组同输入同 seed，预热后重复并取中位数，同时看遮罩内残留、边界、闪烁和背景漂移。
+- H1/H2 每层各缓存一份完整输出。索引、聚类、CPU 运动预处理、设备同步及补偿增加的头维度可能抵消收益。若后端不支持扩展头维度，先用 --hc-no-mass。未验证 GPU FlashAttention、真实权重、手机算子和画质。H4 对少步模型风险尤其高。
+- CPU 测试运行 python -m unittest discover -s tests -p 'test_h*.py' -v。测试覆盖所有开关组合、CFG、异常恢复、权重补偿及预算约束。
